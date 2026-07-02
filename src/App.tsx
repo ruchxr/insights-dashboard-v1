@@ -8,7 +8,7 @@ import NotFound from "./pages/NotFound";
 
 const queryClient = new QueryClient();
 
-#Random msg for commit
+//Random msg for commit
 const App = () => (
   <QueryClientProvider client={queryClient}>
     <TooltipProvider>
