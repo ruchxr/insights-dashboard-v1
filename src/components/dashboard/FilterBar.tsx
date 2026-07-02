@@ -229,6 +229,32 @@ export function FilterBar({
               </SelectContent>
             </Select>
           </div>
+        ) : variant === "summary" ? (
+          <Select
+            value={
+              normalizedScenarios.length === 2
+                ? "both"
+                : normalizedScenarios[0] ?? "both"
+            }
+            onValueChange={(v) =>
+              onFilterChange(
+                "scenarios",
+                v === "both" ? scenarioOptions.map((o) => o.value) : [v]
+              )
+            }
+          >
+            <SelectTrigger className="w-36 h-8 text-sm">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="both">Budget &amp; LBE</SelectItem>
+              {scenarioOptions.map((option) => (
+                <SelectItem key={option.value} value={option.value}>
+                  {option.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
         ) : (
           <Popover>
             <PopoverTrigger asChild>

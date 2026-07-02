@@ -1,6 +1,22 @@
 import { FilterBar } from "./FilterBar";
 import { useFilters, monthlyHorizonOptions, metricOptions } from "@/hooks/useFilters";
 import { useMemo } from "react";
+import {
+  LineChart,
+  Line,
+  BarChart,
+  Bar,
+  Cell,
+  LabelList,
+  XAxis,
+  YAxis,
+  CartesianGrid,
+  Tooltip,
+  Legend,
+  ResponsiveContainer,
+} from "recharts";
+import { countries, countryColors, getCountryBreakdown } from "@/lib/countries";
+import { cn } from "@/lib/utils";
 
 interface MetricRow {
   scenario: string;
@@ -35,6 +51,14 @@ const formatLike = (template: string, num: number) => {
 
   return Math.round(num).toString();
 };
+
+// Scales a formatted value series by a factor, preserving the original formatting
+// (used to derive Optimistic/Conservative scenarios from Latest Forecast).
+const scaleSeries = (values: string[], factor: number): string[] =>
+  values.map((v) => {
+    const num = parseFormattedNumber(v);
+    return num === null ? v : formatLike(v, num * factor);
+  });
 
 const extendSeriesToDec27 = (row: MetricRow): MetricRow => {
   const out = [...row.values];
@@ -393,6 +417,129 @@ export function AssumptionsTab() {
   const budget2026Rows = tableData.filter((row) => row.scenario === "Budget 2026");
   const lbe2026Rows = tableData.filter((row) => row.scenario === "LBE 2026");
 
+  // Net Revenue scenario comparison: Budget & Latest Forecast (LBE) come from the base
+  // data; Optimistic/Conservative are derived variants of Latest Forecast for the
+  // scenario visualization panels above the detailed table.
+  const scenarioSeries = useMemo(() => {
+    const brandData =
+      baseTableData[filters.brand]?.[filters.indication] || baseTableData["brand-a"]["indication-a"];
+    const budgetRow = brandData.find((r) => r.metric === "Net Revenue" && r.scenario === "Budget 2026");
+    const lbeRow = brandData.find((r) => r.metric === "Net Revenue" && r.scenario === "LBE 2026");
+    if (!budgetRow || !lbeRow) return null;
+
+    const startIdx = monthlyHorizonOptions.findIndex((o) => o.value === filters.horizonStart);
+    const endIdx = monthlyHorizonOptions.findIndex((o) => o.value === filters.horizonEnd);
+
+    let months: string[] = [];
+    let budgetValues: string[] = [];
+    let lbeValues: string[] = [];
+
+    if (filters.granularity === "annually") {
+      const startYear = parseInt(filters.horizonStart, 10);
+      const endYear = parseInt(filters.horizonEnd, 10);
+
+      for (let year = startYear; year <= endYear; year++) {
+        const yearShort = year.toString().slice(-2);
+        const idxList = monthlyHorizonOptions
+          .map((m, i) => ({ ...m, idx: i }))
+          .filter((m) => m.label.includes(yearShort));
+        if (idxList.length === 0) continue;
+
+        const sum = (row: MetricRow) =>
+          idxList.reduce((total, m) => total + (parseFormattedNumber(row.values[m.idx]) ?? 0), 0);
+
+        months.push(year.toString());
+        budgetValues.push(formatLike(budgetRow.values[0], sum(budgetRow)));
+        lbeValues.push(formatLike(lbeRow.values[0], sum(lbeRow)));
+      }
+    } else {
+      months = monthlyHorizonOptions.slice(startIdx, endIdx + 1).map((o) => o.label);
+      budgetValues = budgetRow.values.slice(startIdx, endIdx + 1);
+      lbeValues = lbeRow.values.slice(startIdx, endIdx + 1);
+    }
+
+    const optimisticValues = scaleSeries(lbeValues, 1.15);
+    const conservativeValues = scaleSeries(lbeValues, 0.8);
+
+    const chartData = months.map((month, i) => ({
+      month,
+      budget: parseFormattedNumber(budgetValues[i]) ?? 0,
+      forecast: parseFormattedNumber(lbeValues[i]) ?? 0,
+      optimistic: parseFormattedNumber(optimisticValues[i]) ?? 0,
+      conservative: parseFormattedNumber(conservativeValues[i]) ?? 0,
+    }));
+
+    const sumOf = (values: string[]) =>
+      values.reduce((total, v) => total + (parseFormattedNumber(v) ?? 0), 0);
+
+    const totals = {
+      budget: sumOf(budgetValues),
+      forecast: sumOf(lbeValues),
+      optimistic: sumOf(optimisticValues),
+      conservative: sumOf(conservativeValues),
+    };
+
+    const geoBreakdown = {
+      budget: getCountryBreakdown(totals.budget, "assumptions-budget", "net-revenue"),
+      forecast: getCountryBreakdown(totals.forecast, "assumptions-forecast", "net-revenue"),
+      optimistic: getCountryBreakdown(totals.optimistic, "assumptions-optimistic", "net-revenue"),
+      conservative: getCountryBreakdown(totals.conservative, "assumptions-conservative", "net-revenue"),
+    };
+
+    return { chartData, totals, geoBreakdown };
+  }, [filters.brand, filters.indication, filters.granularity, filters.horizonStart, filters.horizonEnd]);
+
+  const summaryRows = useMemo(() => {
+    if (!scenarioSeries) return [];
+    const { totals } = scenarioSeries;
+    const order: { key: keyof typeof totals; label: string }[] = [
+      { key: "optimistic", label: "Optimistic" },
+      { key: "forecast", label: "Latest Forecast" },
+      { key: "budget", label: "Budget" },
+      { key: "conservative", label: "Conservative" },
+    ];
+
+    return order.map(({ key, label }) => {
+      const value = totals[key];
+      const deltaAbs = key === "budget" ? 0 : value - totals.budget;
+      const deltaPct = key === "budget" || totals.budget === 0 ? 0 : (deltaAbs / totals.budget) * 100;
+      return { key, label, value, deltaAbs, deltaPct };
+    });
+  }, [scenarioSeries]);
+
+  const geoRows = useMemo(() => {
+    if (!scenarioSeries) return [];
+    const { geoBreakdown } = scenarioSeries;
+    return countries.map((c) => {
+      const budget = geoBreakdown.budget[c];
+      const forecast = geoBreakdown.forecast[c];
+      const vsBudgetPct = budget !== 0 ? ((forecast - budget) / budget) * 100 : 0;
+      return {
+        country: c,
+        budget,
+        forecast,
+        optimistic: geoBreakdown.optimistic[c],
+        conservative: geoBreakdown.conservative[c],
+        vsBudgetPct,
+      };
+    });
+  }, [scenarioSeries]);
+
+  // Top revenue drivers, expressed as a % swing of the current Latest Forecast total
+  // so the bars scale with whichever brand/indication/horizon is selected.
+  const topDrivers = useMemo(() => {
+    if (!scenarioSeries) return [];
+    const base = scenarioSeries.totals.forecast;
+    const drivers = [
+      { name: "Market Growth", pct: 0.08 },
+      { name: "Competition", pct: -0.045 },
+      { name: "Pricing", pct: 0.03 },
+      { name: "Patient Share", pct: 0.022 },
+      { name: "Access", pct: -0.015 },
+    ];
+    return drivers.map((d) => ({ name: d.name, impact: Math.round(base * d.pct) }));
+  }, [scenarioSeries]);
+
   const handleExportPDF = async () => {
       try {
       const fileUrl = "/assets/example_data.xlsx";
@@ -444,6 +591,228 @@ export function AssumptionsTab() {
       <FilterBar variant="assumptions" filters={filters} onFilterChange={updateFilter} horizonOptions={horizonOptions} onExport={handleExportPDF}/>
 
       <div className="flex-1 p-6 bg-background overflow-auto">
+        {scenarioSeries && (
+          <>
+            <div className="grid grid-cols-1 lg:grid-cols-5 gap-4 mb-4">
+              {/* Scenario Comparison */}
+              <div className="lg:col-span-3 bg-card rounded border border-border p-4">
+                <h3 className="text-sm font-semibold text-foreground uppercase tracking-wide mb-3">
+                  Scenario Comparison – Net Revenue
+                </h3>
+                <ResponsiveContainer width="100%" height={280}>
+                  <LineChart data={scenarioSeries.chartData} margin={{ top: 10, right: 20, left: 10, bottom: 10 }}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="hsl(var(--border))" />
+                    <XAxis
+                      dataKey="month"
+                      tick={{ fontSize: 11, fill: "hsl(var(--muted-foreground))" }}
+                      tickLine={{ stroke: "hsl(var(--border))" }}
+                    />
+                    <YAxis
+                      tickFormatter={(v) => `$${v}`}
+                      tick={{ fontSize: 11, fill: "hsl(var(--muted-foreground))" }}
+                      tickLine={{ stroke: "hsl(var(--border))" }}
+                    />
+                    <Tooltip
+                      formatter={(value: number, name: string) => [`$${value}`, name]}
+                      contentStyle={{
+                        backgroundColor: "hsl(var(--card))",
+                        border: "1px solid hsl(var(--border))",
+                        borderRadius: "4px",
+                      }}
+                    />
+                    <Legend />
+                    <Line
+                      type="monotone"
+                      dataKey="budget"
+                      name="Budget"
+                      stroke="hsl(var(--muted-foreground))"
+                      strokeDasharray="5 3"
+                      strokeWidth={2}
+                      dot={false}
+                    />
+                    <Line
+                      type="monotone"
+                      dataKey="forecast"
+                      name="Latest Forecast"
+                      stroke="hsl(var(--chart-primary))"
+                      strokeWidth={2}
+                      dot={false}
+                    />
+                    <Line
+                      type="monotone"
+                      dataKey="optimistic"
+                      name="Optimistic"
+                      stroke="hsl(var(--chart-increase))"
+                      strokeWidth={2}
+                      dot={false}
+                    />
+                    <Line
+                      type="monotone"
+                      dataKey="conservative"
+                      name="Conservative"
+                      stroke="hsl(var(--chart-decrease))"
+                      strokeWidth={2}
+                      dot={false}
+                    />
+                  </LineChart>
+                </ResponsiveContainer>
+              </div>
+
+              {/* Scenario Summary */}
+              <div className="lg:col-span-2 bg-card rounded border border-border p-4">
+                <h3 className="text-sm font-semibold text-foreground uppercase tracking-wide mb-3">
+                  Scenario Summary ({getDisplayHorizon()})
+                </h3>
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="border-b border-border text-muted-foreground">
+                      <th className="text-left py-2 font-medium">Scenario</th>
+                      <th className="text-right py-2 font-medium">Forecast</th>
+                      <th className="text-right py-2 font-medium">vs Budget ($)</th>
+                      <th className="text-right py-2 font-medium">vs Budget (%)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {summaryRows.map((row) => (
+                      <tr
+                        key={row.key}
+                        className={cn(
+                          "border-b border-border/50",
+                          row.key === "forecast" && "bg-primary/5 font-medium"
+                        )}
+                      >
+                        <td className="py-2 text-foreground">{row.label}</td>
+                        <td className="py-2 text-right text-foreground">${row.value.toLocaleString()}</td>
+                        <td
+                          className={cn(
+                            "py-2 text-right",
+                            row.key === "budget"
+                              ? "text-muted-foreground"
+                              : row.deltaAbs >= 0
+                              ? "text-[hsl(var(--chart-increase))]"
+                              : "text-[hsl(var(--chart-decrease))]"
+                          )}
+                        >
+                          {row.key === "budget"
+                            ? "-"
+                            : `${row.deltaAbs >= 0 ? "+" : ""}$${row.deltaAbs.toLocaleString()}`}
+                        </td>
+                        <td
+                          className={cn(
+                            "py-2 text-right",
+                            row.key === "budget"
+                              ? "text-muted-foreground"
+                              : row.deltaPct >= 0
+                              ? "text-[hsl(var(--chart-increase))]"
+                              : "text-[hsl(var(--chart-decrease))]"
+                          )}
+                        >
+                          {row.key === "budget" ? "-" : `${row.deltaPct >= 0 ? "+" : ""}${row.deltaPct.toFixed(1)}%`}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-5 gap-4 mb-6">
+              {/* Geographic Scenario Exposure */}
+              <div className="lg:col-span-3 bg-card rounded border border-border p-4 overflow-x-auto">
+                <h3 className="text-sm font-semibold text-foreground uppercase tracking-wide mb-3">
+                  Geographic Scenario Exposure
+                </h3>
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="border-b border-border text-muted-foreground">
+                      <th className="text-left py-2 font-medium">Market</th>
+                      <th className="text-right py-2 font-medium">Budget</th>
+                      <th className="text-right py-2 font-medium">Latest Forecast</th>
+                      <th className="text-right py-2 font-medium">Optimistic</th>
+                      <th className="text-right py-2 font-medium">Conservative</th>
+                      <th className="text-right py-2 font-medium">vs Budget (%)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {geoRows.map((row) => (
+                      <tr key={row.country} className="border-b border-border/50">
+                        <td className="py-2 text-foreground">
+                          <span className="inline-flex items-center gap-2 whitespace-nowrap">
+                            <span
+                              className="h-2.5 w-2.5 rounded-full inline-block"
+                              style={{ backgroundColor: countryColors[row.country] }}
+                            />
+                            {row.country}
+                          </span>
+                        </td>
+                        <td className="py-2 text-right text-foreground">${row.budget.toLocaleString()}</td>
+                        <td className="py-2 text-right text-foreground">${row.forecast.toLocaleString()}</td>
+                        <td className="py-2 text-right text-foreground">${row.optimistic.toLocaleString()}</td>
+                        <td className="py-2 text-right text-foreground">${row.conservative.toLocaleString()}</td>
+                        <td
+                          className={cn(
+                            "py-2 text-right",
+                            row.vsBudgetPct >= 0
+                              ? "text-[hsl(var(--chart-increase))]"
+                              : "text-[hsl(var(--chart-decrease))]"
+                          )}
+                        >
+                          {row.vsBudgetPct >= 0 ? "+" : ""}
+                          {row.vsBudgetPct.toFixed(1)}%
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* Top Drivers */}
+              <div className="lg:col-span-2 bg-card rounded border border-border p-4">
+                <h3 className="text-sm font-semibold text-foreground uppercase tracking-wide mb-3">
+                  Top Drivers (by Impact)
+                </h3>
+                <ResponsiveContainer width="100%" height={220}>
+                  <BarChart data={topDrivers} layout="vertical" margin={{ top: 5, right: 40, left: 10, bottom: 5 }}>
+                    <XAxis
+                      type="number"
+                      tickFormatter={(v) => `$${v}`}
+                      tick={{ fontSize: 11, fill: "hsl(var(--muted-foreground))" }}
+                    />
+                    <YAxis
+                      type="category"
+                      dataKey="name"
+                      width={100}
+                      tick={{ fontSize: 11, fill: "hsl(var(--foreground))" }}
+                    />
+                    <Tooltip
+                      formatter={(value: number) => [`${value >= 0 ? "+" : ""}$${value}`, "Impact"]}
+                      contentStyle={{
+                        backgroundColor: "hsl(var(--card))",
+                        border: "1px solid hsl(var(--border))",
+                        borderRadius: "4px",
+                      }}
+                    />
+                    <Bar dataKey="impact" radius={[0, 4, 4, 0]}>
+                      {topDrivers.map((d, i) => (
+                        <Cell
+                          key={i}
+                          fill={d.impact >= 0 ? "hsl(var(--chart-increase))" : "hsl(var(--chart-decrease))"}
+                        />
+                      ))}
+                      <LabelList
+                        dataKey="impact"
+                        position="right"
+                        formatter={(v: number) => `${v >= 0 ? "+" : ""}$${v}`}
+                        style={{ fill: "hsl(var(--foreground))", fontSize: 11 }}
+                      />
+                    </Bar>
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+          </>
+        )}
+
         <div className="mb-4">
           <h2 className="text-lg font-semibold text-foreground">
             Assumptions - {getBrandLabel()} - {getIndicationLabel()} ({getDisplayHorizon()})

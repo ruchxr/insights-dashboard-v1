@@ -2,6 +2,8 @@ import { FilterBar } from "./FilterBar";
 import {
   LineChart,
   Line,
+  BarChart,
+  Bar,
   XAxis,
   YAxis,
   CartesianGrid,
@@ -10,10 +12,19 @@ import {
   ResponsiveContainer,
 } from "recharts";
 import { useFilters, monthlyHorizonOptions } from "@/hooks/useFilters";
-import { useMemo, useRef } from "react";
+import { Fragment, useMemo, useRef, useState } from "react";
 import html2canvas from "html2canvas";
 import jsPDF from "jspdf";
 import * as XLSX from "xlsx";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { cn } from "@/lib/utils";
+import { countries, countryColors, getCountryBreakdown } from "@/lib/countries";
 
 // Line multiplier for different treatment lines
 const getLineMultiplier = (line: string): number => {
@@ -501,6 +512,8 @@ export function SummaryTab() {
   } = useFilters("summary");
   
   const chartRef = useRef<HTMLDivElement>(null);
+  const [stackBy, setStackBy] = useState<"country" | "none">("country");
+  const [chartType, setChartType] = useState<"bar" | "line">("bar");
 
   const handleExportPDF = async () => {
     try {
@@ -538,7 +551,7 @@ export function SummaryTab() {
   }
   };
 
-  const { chartData, tableData, tableMonths, metricUnit, metricSuffix } = useMemo(() => {
+  const { chartData, tableData, tableMonths, metricUnit, metricSuffix, countryTableSections } = useMemo(() => {
     const brandData = baseChartData[filters.brand] || baseChartData["brand-a"];
     const metricData = brandData[filters.metric] || getDefaultMetricData();
 
@@ -621,14 +634,83 @@ export function SummaryTab() {
       tableRows["LBE 2026"] = filteredData.map((d) => `${unit}${d.lbe2026}${suffix}`);
     }
 
-    return { chartData: filteredData, tableData: tableRows, tableMonths: months, metricUnit: unit, metricSuffix: suffix };
+    // Per-country breakdown, layered on top of the aggregate series for the
+    // "Stack by: Country" chart + table views. Computed once per row/scenario so the
+    // chart and table stay in sync.
+    const breakdownsByRow = filteredData.map((d) => ({
+      budget2026: getCountryBreakdown(d.budget2026, d.month, filters.metric),
+      lbe2026: getCountryBreakdown(d.lbe2026, `${d.month}-lbe`, filters.metric),
+    }));
+
+    const countryChartData = filteredData.map((d, i) => {
+      const row: Record<string, number | string> = { ...d };
+      countries.forEach((c) => {
+        row[`${c}_budget2026`] = breakdownsByRow[i].budget2026[c];
+        row[`${c}_lbe2026`] = breakdownsByRow[i].lbe2026[c];
+      });
+      return row;
+    });
+
+    const countryTableSections = (["budget2026", "lbe2026"] as const)
+      .filter((s) => filters.scenarios.includes(s))
+      .map((scenario) => {
+        const rows = countries.map((c) => ({
+          country: c,
+          values: breakdownsByRow.map((b) => `${unit}${b[scenario][c]}${suffix}`),
+        }));
+        const totals = filteredData.map((d) => `${unit}${d[scenario]}${suffix}`);
+        return {
+          scenario,
+          label: scenario === "budget2026" ? "Budget 2026" : "LBE 2026",
+          rows,
+          totals,
+        };
+      });
+
+    return {
+      chartData: countryChartData,
+      tableData: tableRows,
+      tableMonths: months,
+      metricUnit: unit,
+      metricSuffix: suffix,
+      countryTableSections,
+    };
   }, [filters]);
 
+  const showbudget2026 = filters.scenarios.includes("budget2026");
+  const showlbe2026 = filters.scenarios.includes("lbe2026");
+
   const yAxisDomain = useMemo(() => {
-    const allValues = chartData.flatMap((d) => [d.budget2026, d.lbe2026]);
+    let allValues: number[];
+
+    if (stackBy === "country") {
+      if (chartType === "bar") {
+        // Bars stack countries per scenario, so the domain must cover the summed height.
+        allValues = chartData.flatMap((d) => {
+          const totals: number[] = [];
+          if (showbudget2026)
+            totals.push(countries.reduce((sum, c) => sum + Number(d[`${c}_budget2026`] || 0), 0));
+          if (showlbe2026)
+            totals.push(countries.reduce((sum, c) => sum + Number(d[`${c}_lbe2026`] || 0), 0));
+          return totals;
+        });
+      } else {
+        // Lines don't stack, so the domain only needs to cover the largest single country value.
+        allValues = chartData.flatMap((d) =>
+          countries.flatMap((c) => [
+            showbudget2026 ? Number(d[`${c}_budget2026`] || 0) : 0,
+            showlbe2026 ? Number(d[`${c}_lbe2026`] || 0) : 0,
+          ])
+        );
+      }
+    } else {
+      allValues = chartData.flatMap((d) => [Number(d.budget2026), Number(d.lbe2026)]);
+    }
+
+    if (allValues.length === 0) allValues = [0];
     const min = Math.min(...allValues);
     const max = Math.max(...allValues);
-    
+
     // Handle different metric types with appropriate ranges
     if (filters.metric === "market-share" || filters.metric === "compliance" || 
         filters.metric === "access-percent" || filters.metric === "discount") {
@@ -641,10 +723,7 @@ export function SummaryTab() {
       return [0, Math.ceil(max) + 1];
     }
     return [0, Math.ceil(max / 10) * 10 + 10];
-  }, [chartData, filters.metric]);
-
-  const showbudget2026 = filters.scenarios.includes("budget2026");
-  const showlbe2026 = filters.scenarios.includes("lbe2026");
+  }, [chartData, filters.metric, stackBy, chartType, showbudget2026, showlbe2026]);
 
   return (
     <div className="flex flex-col h-full">
@@ -659,61 +738,218 @@ export function SummaryTab() {
       <div className="flex-1 p-6 bg-background overflow-auto" ref={chartRef}>
         {/* Chart Section */}
         <div className="bg-card rounded border border-border p-6 mb-6">
-          <h2 className="text-xl font-semibold text-center text-foreground mb-4">
-            {getMetricLabel()} {metricUnit && `(${metricUnit})`}{metricSuffix && `(${metricSuffix})`} -{" "}
-            {getBrandLabel()} ({getDisplayHorizon()})
-          </h2>
+          <div className="flex items-center justify-between flex-wrap gap-3 mb-4">
+            <h2 className="text-xl font-semibold text-foreground">
+              {getMetricLabel()} {metricUnit && `(${metricUnit})`}{metricSuffix && `(${metricSuffix})`} -{" "}
+              {getBrandLabel()} ({getDisplayHorizon()})
+            </h2>
+
+            <div className="flex items-center gap-3">
+              <div className="flex items-center gap-2">
+                <label className="text-xs font-medium text-muted-foreground">
+                  Stack by
+                </label>
+                <Select
+                  value={stackBy}
+                  onValueChange={(v) => setStackBy(v as "country" | "none")}
+                >
+                  <SelectTrigger className="w-28 h-8 text-sm">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="country">Country</SelectItem>
+                    <SelectItem value="none">None</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="flex rounded-md border border-border overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setChartType("bar")}
+                  className={cn(
+                    "px-3 py-1.5 text-sm font-medium transition-colors",
+                    chartType === "bar"
+                      ? "bg-blue-900 text-white"
+                      : "bg-card text-foreground hover:bg-muted"
+                  )}
+                >
+                  Columns
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setChartType("line")}
+                  className={cn(
+                    "px-3 py-1.5 text-sm font-medium transition-colors border-l border-border",
+                    chartType === "line"
+                      ? "bg-blue-900 text-white"
+                      : "bg-card text-foreground hover:bg-muted"
+                  )}
+                >
+                  Line
+                </button>
+              </div>
+            </div>
+          </div>
 
           <ResponsiveContainer width="100%" height={350}>
-            <LineChart
-              data={chartData}
-              margin={{ top: 20, right: 30, left: 20, bottom: 20 }}
-            >
-              <XAxis
-                dataKey="month"
-                tick={{ fontSize: 11, fill: "hsl(var(--muted-foreground))" }}
-                tickLine={{ stroke: "hsl(var(--border))" }}
-              />
-              <YAxis
-                tickFormatter={(value) => `${metricUnit}${value}${metricSuffix}`}
-                tick={{ fontSize: 11, fill: "hsl(var(--muted-foreground))" }}
-                tickLine={{ stroke: "hsl(var(--border))" }}
-                domain={yAxisDomain}
-              />
-              <Tooltip
-                formatter={(value: number) => [
-                  `${metricUnit}${value}${metricSuffix}`,
-                  "",
-                ]}
-                contentStyle={{
-                  backgroundColor: "hsl(var(--card))",
-                  border: "1px solid hsl(var(--border))",
-                  borderRadius: "4px",
-                }}
-              />
-              <Legend />
+            {chartType === "bar" ? (
+              <BarChart
+                data={chartData}
+                margin={{ top: 20, right: 30, left: 20, bottom: 20 }}
+              >
+                <XAxis
+                  dataKey="month"
+                  tick={{ fontSize: 11, fill: "hsl(var(--muted-foreground))" }}
+                  tickLine={{ stroke: "hsl(var(--border))" }}
+                />
+                <YAxis
+                  tickFormatter={(value) => `${metricUnit}${value}${metricSuffix}`}
+                  tick={{ fontSize: 11, fill: "hsl(var(--muted-foreground))" }}
+                  tickLine={{ stroke: "hsl(var(--border))" }}
+                  domain={yAxisDomain}
+                />
+                <Tooltip
+                  formatter={(value: number, name: string) => [
+                    `${metricUnit}${value}${metricSuffix}`,
+                    name,
+                  ]}
+                  contentStyle={{
+                    backgroundColor: "hsl(var(--card))",
+                    border: "1px solid hsl(var(--border))",
+                    borderRadius: "4px",
+                  }}
+                />
+                <Legend />
 
-              {showbudget2026 && (
-                <Line
-                  type="monotone"
-                  dataKey="budget2026"
-                  stroke="hsl(var(--chart-primary))"
-                  strokeWidth={2}
-                  dot={false}
-                  name="Budget 2026"
+                {stackBy === "country" ? (
+                  <>
+                    {countries.map((c) => (
+                      <Bar
+                        key={`${c}-budget2026`}
+                        dataKey={`${c}_budget2026`}
+                        stackId="budget2026"
+                        fill={countryColors[c]}
+                        name={c}
+                        hide={!showbudget2026}
+                      />
+                    ))}
+                    {countries.map((c) => (
+                      <Bar
+                        key={`${c}-lbe2026`}
+                        dataKey={`${c}_lbe2026`}
+                        stackId="lbe2026"
+                        fill={countryColors[c]}
+                        fillOpacity={0.55}
+                        name={c}
+                        legendType="none"
+                        hide={!showlbe2026}
+                      />
+                    ))}
+                  </>
+                ) : (
+                  <>
+                    {showbudget2026 && (
+                      <Bar
+                        dataKey="budget2026"
+                        fill="hsl(var(--chart-primary))"
+                        name="Budget 2026"
+                      />
+                    )}
+                    {showlbe2026 && (
+                      <Bar
+                        dataKey="lbe2026"
+                        fill="hsl(var(--chart-secondary))"
+                        name="LBE 2026"
+                      />
+                    )}
+                  </>
+                )}
+              </BarChart>
+            ) : (
+              <LineChart
+                data={chartData}
+                margin={{ top: 20, right: 30, left: 20, bottom: 20 }}
+              >
+                <XAxis
+                  dataKey="month"
+                  tick={{ fontSize: 11, fill: "hsl(var(--muted-foreground))" }}
+                  tickLine={{ stroke: "hsl(var(--border))" }}
                 />
-              )}
-              {showlbe2026 && (
-                <Line
-                  type="monotone"
-                  dataKey="lbe2026"
-                  stroke="hsl(var(--chart-secondary))"
-                  strokeWidth={2}
-                  dot={false}
-                  name="LBE 2026"
+                <YAxis
+                  tickFormatter={(value) => `${metricUnit}${value}${metricSuffix}`}
+                  tick={{ fontSize: 11, fill: "hsl(var(--muted-foreground))" }}
+                  tickLine={{ stroke: "hsl(var(--border))" }}
+                  domain={yAxisDomain}
                 />
-              )}
-            </LineChart>
+                <Tooltip
+                  formatter={(value: number, name: string) => [
+                    `${metricUnit}${value}${metricSuffix}`,
+                    name,
+                  ]}
+                  contentStyle={{
+                    backgroundColor: "hsl(var(--card))",
+                    border: "1px solid hsl(var(--border))",
+                    borderRadius: "4px",
+                  }}
+                />
+                <Legend />
+
+                {stackBy === "country" ? (
+                  <>
+                    {showbudget2026 &&
+                      countries.map((c) => (
+                        <Line
+                          key={`${c}-budget2026`}
+                          type="monotone"
+                          dataKey={`${c}_budget2026`}
+                          stroke={countryColors[c]}
+                          strokeWidth={2}
+                          dot={false}
+                          name={c}
+                        />
+                      ))}
+                    {showlbe2026 &&
+                      countries.map((c) => (
+                        <Line
+                          key={`${c}-lbe2026`}
+                          type="monotone"
+                          dataKey={`${c}_lbe2026`}
+                          stroke={countryColors[c]}
+                          strokeWidth={2}
+                          strokeDasharray="4 3"
+                          dot={false}
+                          name={c}
+                          legendType="none"
+                        />
+                      ))}
+                  </>
+                ) : (
+                  <>
+                    {showbudget2026 && (
+                      <Line
+                        type="monotone"
+                        dataKey="budget2026"
+                        stroke="hsl(var(--chart-primary))"
+                        strokeWidth={2}
+                        dot={false}
+                        name="Budget 2026"
+                      />
+                    )}
+                    {showlbe2026 && (
+                      <Line
+                        type="monotone"
+                        dataKey="lbe2026"
+                        stroke="hsl(var(--chart-secondary))"
+                        strokeWidth={2}
+                        dot={false}
+                        name="LBE 2026"
+                      />
+                    )}
+                  </>
+                )}
+              </LineChart>
+            )}
           </ResponsiveContainer>
         </div>
 
@@ -722,7 +958,9 @@ export function SummaryTab() {
           <table className="w-full text-sm">
             <thead>
               <tr className="bg-blue-900 text-dashboard-table-header-foreground">
-                <th className="px-3 py-2 text-left font-semibold sticky left-0 bg-dashboard-table-header"></th>
+                <th className="px-3 py-2 text-left font-semibold sticky left-0 bg-dashboard-table-header">
+                  {stackBy === "country" ? "Country" : ""}
+                </th>
                 {tableMonths.map((month) => (
                   <th
                     key={month}
@@ -734,21 +972,67 @@ export function SummaryTab() {
               </tr>
             </thead>
             <tbody>
-              {Object.entries(tableData).map(([scenario, values], idx) => (
-                <tr
-                  key={scenario}
-                  className={idx % 2 === 0 ? "bg-card" : "bg-muted/30"}
-                >
-                  <td className="px-3 py-2 font-medium text-foreground sticky left-0 bg-inherit border-r border-border">
-                    {scenario}
-                  </td>
-                  {values.map((value, i) => (
-                    <td key={i} className="px-3 py-2 text-center text-foreground">
-                      {value}
-                    </td>
+              {stackBy === "country"
+                ? countryTableSections.map((section) => (
+                    <Fragment key={section.scenario}>
+                      {countryTableSections.length > 1 && (
+                        <tr key={`${section.scenario}-header`} className="bg-muted/60">
+                          <td
+                            colSpan={tableMonths.length + 1}
+                            className="px-3 py-1.5 font-semibold text-foreground sticky left-0 bg-muted/60"
+                          >
+                            {section.label}
+                          </td>
+                        </tr>
+                      )}
+                      {section.rows.map((row, idx) => (
+                        <tr
+                          key={`${section.scenario}-${row.country}`}
+                          className={idx % 2 === 0 ? "bg-card" : "bg-muted/30"}
+                        >
+                          <td className="px-3 py-2 font-medium text-foreground sticky left-0 bg-inherit border-r border-border">
+                            <span className="inline-flex items-center gap-2">
+                              <span
+                                className="h-2.5 w-2.5 rounded-full inline-block"
+                                style={{ backgroundColor: countryColors[row.country] }}
+                              />
+                              {row.country}
+                            </span>
+                          </td>
+                          {row.values.map((value, i) => (
+                            <td key={i} className="px-3 py-2 text-center text-foreground">
+                              {value}
+                            </td>
+                          ))}
+                        </tr>
+                      ))}
+                      <tr key={`${section.scenario}-total`} className="bg-muted/50 font-semibold">
+                        <td className="px-3 py-2 text-foreground sticky left-0 bg-muted/50 border-r border-border">
+                          Total
+                        </td>
+                        {section.totals.map((value, i) => (
+                          <td key={i} className="px-3 py-2 text-center text-foreground">
+                            {value}
+                          </td>
+                        ))}
+                      </tr>
+                    </Fragment>
+                  ))
+                : Object.entries(tableData).map(([scenario, values], idx) => (
+                    <tr
+                      key={scenario}
+                      className={idx % 2 === 0 ? "bg-card" : "bg-muted/30"}
+                    >
+                      <td className="px-3 py-2 font-medium text-foreground sticky left-0 bg-inherit border-r border-border">
+                        {scenario}
+                      </td>
+                      {values.map((value, i) => (
+                        <td key={i} className="px-3 py-2 text-center text-foreground">
+                          {value}
+                        </td>
+                      ))}
+                    </tr>
                   ))}
-                </tr>
-              ))}
             </tbody>
           </table>
         </div>
